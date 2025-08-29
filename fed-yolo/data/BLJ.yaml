@@ -1,0 +1,16 @@
+path: /home/jndx01/dqf/dqf/dataset/cut/BLJ
+train: /home/jndx01/dqf/dqf/dataset/cut/BLJ/train/images
+val: /home/jndx01/dqf/dqf/dataset/cut/BLJ/train/images
+test: test/images
+names:
+  0: 开裂（Crazing）
+  1: 内含物（Inclusion）
+  2: 斑块（Patches）
+  3: 点蚀（Pitted Surface）
+  4: 轧制氧化皮（Rolled-in Scale）
+  5: 划痕（Scratches）
+  6: 6
+  7: 7
+  8: 8
+  9: 9
+nc: 10

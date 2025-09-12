@@ -1,25 +1,6 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""
-Train a YOLOv5 model on a custom dataset. Models and datasets download automatically from the latest YOLOv5 release.
-
-Usage - Single-GPU training:
-    $ python train.py --data coco128.yaml --weights yolov5s.pt --img 640  # from pretrained (recommended)
-    $ python train.py --data coco128.yaml --weights '' --cfg yolov5s.yaml --img 640  # from scratch
-
-Usage - Multi-GPU DDP training:
-    $ python -m torch.distributed.run --nproc_per_node 4 --master_port 1 train.py --data coco128.yaml --weights yolov5s.pt --img 640 --device 0,1,2,3
-
-Usage - Federated Learning:
-    $ python train.py --data coco128.yaml --weights yolov5s.pt --federated --num-clients 4 --fed-rounds 10 --local-epochs 2
-
-Models:     https://github.com/ultralytics/yolov5/tree/master/models
-Datasets:   https://github.com/ultralytics/yolov5/tree/master/data
-Tutorial:   https://docs.ultralytics.com/yolov5/tutorials/train_custom_data
-"""
-
 import argparse
 import math
-import os
 import random
 import subprocess
 import sys
@@ -28,6 +9,8 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 import numpy as np
+import os
+os.environ["USE_LIBUV"] = "0"
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -108,424 +91,510 @@ GIT_INFO = check_git_info()
 
 # ==================== 联邦学习相关函数 ====================
 
+class CroppedDataset(torch.utils.data.Dataset):
+    """
+    将原始数据集中的每一张图片切出指定 patch，并同步修正标签。
+    供 split_dataset_to_clients() 使用。
+    """
+    def __init__(self, original_dataset, part_idx, num_per_side):
+        """
+        original_dataset: LoadImagesAndLabels 等标准 yolo 数据集
+        part_idx:         该客户端负责的分块编号 (0..num_clients-1)
+        num_per_side:     单边切分数量，必须满足 num_clients == num_per_side**2
+        """
+        self.original_dataset = original_dataset
+        self.part_idx = part_idx
+        self.num_per_side = num_per_side
+
+    def __len__(self):
+        return len(self.original_dataset)
+
+    def __getitem__(self, idx):
+        img, labels, path, shapes = self.original_dataset[idx]  # img: (C,H,W)
+        _, img_h, img_w = img.shape
+
+        # 计算 patch 尺寸
+        part_w = img_w // self.num_per_side
+        part_h = img_h // self.num_per_side
+
+        # patch 左上角坐标
+        i = self.part_idx // self.num_per_side
+        j = self.part_idx % self.num_per_side
+        y0, y1 = i * part_h, (i + 1) * part_h
+        x0, x1 = j * part_w, (j + 1) * part_w
+
+        # 切图
+        img_crop = img[:, y0:y1, x0:x1]
+
+        # 过滤并修正标签
+        new_labels = []
+        for lab in labels:
+            if lab.numel() != 5:
+                continue
+            cls_, x_c, y_c, w_, h_ = lab.tolist()
+            x_c_abs = x_c * img_w
+            y_c_abs = y_c * img_h
+
+            # 仅保留中心落在该 patch 内的目标
+            if x0 <= x_c_abs < x1 and y0 <= y_c_abs < y1:
+                # 归一化到 patch 坐标系
+                new_labels.append([
+                    cls_,
+                    (x_c_abs - x0) / part_w,
+                    (y_c_abs - y0) / part_h,
+                    w_ * img_w / part_w,
+                    h_ * img_h / part_h
+                ])
+        if new_labels:
+            new_labels = torch.tensor(new_labels, dtype=torch.float32)
+        else:
+            new_labels = torch.zeros((0, 5), dtype=torch.float32)
+
+        return img_crop, new_labels, path, shapes
+
+def collate_fn(batch):
+    """
+    自定义 collate_fn，处理变长 targets（标签）
+    batch: list of (fused_feat, target)
+    """
+    fused_feats, targets = zip(*batch)
+    fused_feats = torch.stack(fused_feats, 0)
+    # targets 是 list[tensor]，保持原样，不 stack
+    return fused_feats, list(targets)
+
+class UnifiedFusionDataset(torch.utils.data.Dataset):
+    def __init__(self, g, gt, cfs_list, target_channels=256, target_size=(44, 44)):
+        self.g, self.gt = g, gt
+        self.cfs_list = cfs_list
+        self.target_channels = target_channels
+        self.target_size = target_size
+        self.len = len(g)
+
+    def __len__(self):
+        return self.len
+
+    def _fix(self, t):
+        if t.shape[0] != self.target_channels:
+            t = nn.Conv2d(t.shape[0], self.target_channels, 1)(t.unsqueeze(0)).squeeze(0)
+        t = F.interpolate(t.unsqueeze(0), size=self.target_size, mode='bilinear', align_corners=False).squeeze(0)
+        return t
+
+    def __getitem__(self, idx):
+        gf = self._fix(self.g[idx].float())
+        cfs = [self._fix(cfs[idx].float()) if idx < len(cfs) else
+               torch.zeros(self.target_channels, *self.target_size)
+               for cfs in self.cfs_list]
+        fused = torch.cat([gf] + cfs, dim=0)
+        return fused.detach(), self.gt[idx]
+
 def split_dataset_to_clients(dataset, num_clients, shuffle=True):
-    """将数据集划分为多个客户端数据集，每个客户端获得每张图片的一个切割部分"""
-    # 确保客户端数量是平方数，例如1, 4, 9等
+    """
+    将数据集按"空间切块"方式划分给若干个客户端。
+    每个客户端得到每幅图的固定一块区域。
+    要求 num_clients 是完全平方数（1,4,9...）。
+    返回 list[Dataset]。
+    """
     num_per_side = int(math.sqrt(num_clients))
     if num_per_side * num_per_side != num_clients:
         raise ValueError("num_clients must be a perfect square (e.g., 1, 4, 9, 16)")
 
-    # 创建自定义数据集类来处理切割后的图像和标签
-    class CroppedDataset(torch.utils.data.Dataset):
-        def __init__(self, original_dataset, part_indices):
-            self.original_dataset = original_dataset
-            self.part_indices = part_indices  # 每个样本对应的切割部分索引列表
-
-        def __len__(self):
-            return len(self.original_dataset)
-
-        def __getitem__(self, idx):
-            # 获取原始数据
-            img, labels, path, shapes = self.original_dataset[idx]
-            part_idx = self.part_indices[idx]
-
-            # 计算图像尺寸
-            _, img_height, img_width = img.shape
-
-            # 计算每个切割部分的宽度和高度
-            part_width = img_width // num_per_side
-            part_height = img_height // num_per_side
-
-            # 计算切割区域的坐标
-            i = part_idx // num_per_side
-            j = part_idx % num_per_side
-            x_start = j * part_width
-            x_end = (j + 1) * part_width
-            y_start = i * part_height
-            y_end = (i + 1) * part_height
-
-            # 切割图像
-            img_cropped = img[:, y_start:y_end, x_start:x_end]
-
-            # 调整标签：只保留在该区域内的目标，并调整坐标
-            labels_cropped = []
-            for label in labels:
-                if len(label) == 0:
-                    continue
-
-                # 标签格式为[class, x_center, y_center, width, height]（归一化坐标）
-                # 确保标签有5个值
-                if label.numel() != 5:
-                    continue  # 跳过格式不正确的标签
-
-                x_center_abs = label[1] * img_width
-                y_center_abs = label[2] * img_height
-
-                # 检查目标中心是否在该区域内
-                if x_start <= x_center_abs < x_end and y_start <= y_center_abs < y_end:
-                    # 调整坐标到切割部分
-                    x_center_new = (x_center_abs - x_start) / part_width
-                    y_center_new = (y_center_abs - y_start) / part_height
-                    width_new = label[3] * img_width / part_width
-                    height_new = label[4] * img_height / part_height
-
-                    # 确保坐标在[0,1]范围内
-                    x_center_new = max(0, min(1, x_center_new))
-                    y_center_new = max(0, min(1, y_center_new))
-                    width_new = max(0, min(1, width_new))
-                    height_new = max(0, min(1, height_new))
-
-                    # 创建新标签，确保只有5个值
-                    new_label = torch.zeros(5, dtype=label.dtype, device=label.device)
-                    new_label[0] = label[0]  # class
-                    new_label[1] = x_center_new
-                    new_label[2] = y_center_new
-                    new_label[3] = width_new
-                    new_label[4] = height_new
-                    labels_cropped.append(new_label)
-
-            # 转换为tensor
-            if len(labels_cropped) > 0:
-                labels_cropped = torch.stack(labels_cropped)
-            else:
-                labels_cropped = torch.zeros((0, 5), dtype=torch.float32)
-
-            return img_cropped, labels_cropped, path, shapes
-
-    # 为每个客户端创建数据集
-    client_datasets = []
-
-    # 为每个样本随机分配一个切割部分
-    num_samples = len(dataset)
+    # 决定每张图属于哪一个 patch
+    n_samples = len(dataset)
     if shuffle:
-        part_assignments = [random.randint(0, num_clients - 1) for _ in range(num_samples)]
+        assignments = [random.randint(0, num_clients - 1) for _ in range(n_samples)]
     else:
-        # 循环分配切割部分
-        part_assignments = [i % num_clients for i in range(num_samples)]
+        assignments = [i % num_clients for i in range(n_samples)]
 
-    # 为每个客户端创建数据集
-    for client_idx in range(num_clients):
-        # 找出分配给这个客户端的样本索引
-        client_indices = [i for i, part_idx in enumerate(part_assignments) if part_idx == client_idx]
-
-        # 创建客户端数据集
-        client_dataset = torch.utils.data.Subset(
-            CroppedDataset(dataset, part_assignments),
-            client_indices
+    client_datasets = []
+    for cid in range(num_clients):
+        indices = [i for i, a in enumerate(assignments) if a == cid]
+        ds = torch.utils.data.Subset(
+            CroppedDataset(dataset, cid, num_per_side),
+            indices
         )
-        client_datasets.append(client_dataset)
+        client_datasets.append(ds)
 
     return client_datasets
 
 
-def train_client(model, dataloader, device, hyp, opt, epochs=1, nc=80):
-    """客户端本地训练函数"""
-    model.train()
+
+class FeatureExtractor(nn.Module):
+    """特征提取器 - 提取客户端图像的特征"""
+
+    def __init__(self, backbone):
+        super(FeatureExtractor, self).__init__()
+        # 使用YOLOv5的主干网络作为特征提取器
+        self.backbone = backbone
+
+    def forward(self, x):
+        # 提取特征
+        return self.backbone(x)
+
+
+class GlobalFeatureExtractor(nn.Module):
+    """全局特征提取器 - 处理低分辨率原图"""
+
+    def __init__(self, backbone, scale_factor=0.5):  # 修改为0.5，表示一半尺寸
+        super(GlobalFeatureExtractor, self).__init__()
+        self.backbone = backbone
+        self.scale_factor = scale_factor
+        self.downsample = nn.Upsample(scale_factor=scale_factor, mode='bilinear', align_corners=False)
+
+    def forward(self, x):
+        # 下采样获取一半尺寸的图像
+        x_half_size = self.downsample(x)
+        # 提取全局特征
+        return self.backbone(x_half_size)
+
+class FeatureFusionModule(nn.Module):
+    def __init__(self, in_channels, out_channels, num_clients):
+        super(FeatureFusionModule, self).__init__()
+        self.out_channels = out_channels
+        self.num_clients = num_clients
+
+        # 用于调整全局特征和局部特征的卷积层
+        self.global_adjust = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+        self.local_adjust = nn.ModuleList([
+            nn.Conv2d(in_channels, out_channels, kernel_size=1)
+            for _ in range(num_clients)
+        ])
+
+        # 最终融合卷积层
+        self.fusion_conv = nn.Sequential(
+            nn.Conv2d(out_channels * (num_clients + 1), out_channels, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True)
+        )
+
+        LOGGER.info(f"FeatureFusionModule initialized with in_channels={in_channels}, out_channels={out_channels}")
+
+    def forward(self, global_feat, local_feats):
+        # 调整全局特征
+        global_feat_adjusted = self.global_adjust(global_feat)
+
+        # 调整并上采样所有局部特征以匹配全局特征尺寸
+        adjusted_local_feats = []
+        for i, local_feat in enumerate(local_feats):
+            # 调整通道数
+            local_feat_adjusted = self.local_adjust[i](local_feat)
+
+            # 上采样到全局特征尺寸
+            if local_feat_adjusted.shape[2:] != global_feat_adjusted.shape[2:]:
+                local_feat_adjusted = F.interpolate(
+                    local_feat_adjusted,
+                    size=global_feat_adjusted.shape[2:],
+                    mode='bilinear',
+                    align_corners=False
+                )
+            adjusted_local_feats.append(local_feat_adjusted)
+
+        # 在通道维度上拼接所有特征
+        fused_feat = torch.cat([global_feat_adjusted] + adjusted_local_feats, dim=1)
+
+        # 通过融合卷积层
+        fused_feat = self.fusion_conv(fused_feat)
+
+        LOGGER.info(f"FeatureFusionModule output shape: {fused_feat.shape}")
+        return fused_feat
+
+
+def extract_client_features(model, dataloader, device):
+    model.eval()
     model.to(device)
 
-    # 确保所有参数需要梯度
-    for param in model.parameters():
-        param.requires_grad = True
+    all_features = []
+    all_targets = []
 
-    # 初始化优化器
-    optimizer = smart_optimizer(model, opt.optimizer, hyp['lr0'], hyp['momentum'], hyp['weight_decay'])
+    with torch.no_grad():
+        for imgs, targets, paths, _ in dataloader:
+            imgs_resized = F.interpolate(
+                imgs,
+                size=(opt.imgsz // 2, opt.imgsz // 2),
+                mode='bilinear',
+                align_corners=False
+            )
+            imgs_resized = imgs_resized.to(device, non_blocking=True).float() / 255
 
-    # 初始化损失计算
-    compute_loss = ComputeLoss(model, hyp)  # 传递 hyp 参数
+            features = model(imgs_resized)
+            if isinstance(features, (tuple, list)):
+                features = features[-1]
 
-    # 训练循环
-    total_loss = 0.0
-    for epoch in range(epochs):
-        model.train()
-        epoch_loss = 0.0
-        batch_count = 0
+            # ✅ 每张图单独保存为 [C, H, W]
+            for i in range(features.size(0)):
+                all_features.append(features[i].cpu())  # [C, H, W]
 
-        for i, (imgs, targets, paths, _) in enumerate(dataloader):
-            imgs = imgs.to(device, non_blocking=True).float() / 255
+            # 处理标签
+            for t in targets:
+                if t.dim() == 1:
+                    t = t.unsqueeze(0)
+                all_targets.append(t)
 
-            # 确保目标也在设备上，并正确处理格式
-            processed_targets = []
-            if targets is not None and len(targets) > 0:
-                for img_idx, t in enumerate(targets):
-                    if t.dim() == 1:
-                        t = t.unsqueeze(0)
+    return all_features, all_targets
 
-                    t = t.to(device)
 
-                    if len(t) > 0:
-                        # 检查目标格式并确保正确性
-                        if t.shape[1] == 5:  # [class, x, y, w, h]
-                            t_cls = t[:, 0:1]
-                            if (t_cls >= nc).any() or (t_cls < 0).any():
-                                valid_mask = (t_cls < nc) & (t_cls >= 0)
-                                t = t[valid_mask.squeeze()]
-                                if len(t) == 0:
-                                    continue
-                            elif opt.single_cls:
-                                t[:, 0] = 0
+class FeatureFusionDataset(torch.utils.data.Dataset):
+    def __init__(self, global_features, global_targets, client_features_list, client_targets_list, target_channels=256, target_size=(44, 44)):
+        self.global_features = global_features
+        self.global_targets = global_targets
+        self.client_features_list = client_features_list
+        self.client_targets_list = client_targets_list
+        self.target_channels = target_channels
+        self.target_size = target_size
+        self.length = len(global_features)
 
-                            img_indices = torch.full((t.size(0), 1), img_idx, device=device, dtype=t.dtype)
-                            t_with_index = torch.cat((img_indices, t), dim=1)
-                            processed_targets.append(t_with_index)
-                        elif t.shape[1] == 6:  # [image_index, class, x, y, w, h]
-                            # 直接使用，不需要添加图像索引
-                            t_cls = t[:, 1:2]  # 类别在第二列
-                            if (t_cls >= nc).any() or (t_cls < 0).any():
-                                valid_mask = (t_cls < nc) & (t_cls >= 0)
-                                t = t[valid_mask.squeeze()]
-                                if len(t) == 0:
-                                    continue
-                            elif opt.single_cls:
-                                t[:, 1] = 0  # 设置单类别
+    def __len__(self):
+        return self.length
 
-                            processed_targets.append(t)
+    def _adjust(self, tensor):
+        # 调整通道数
+        if tensor.shape[0] != self.target_channels:
+            adjust_conv = nn.Conv2d(tensor.shape[0], self.target_channels, kernel_size=1).to(tensor.device)
+            tensor = adjust_conv(tensor.unsqueeze(0)).squeeze(0)
+        # 调整空间尺寸
+        tensor = F.interpolate(tensor.unsqueeze(0), size=self.target_size, mode='bilinear', align_corners=False).squeeze(0)
+        return tensor
 
-            if processed_targets:
-                targets_tensor = torch.cat(processed_targets, dim=0)
-                # 确保图像索引不超出范围
-                if targets_tensor[:, 0].max() >= imgs.shape[0]:
-                    targets_tensor[:, 0] = targets_tensor[:, 0].clamp(0, imgs.shape[0] - 1)
+    def __getitem__(self, idx):
+        global_feat = self.global_features[idx].float()
+        global_feat = self._adjust(global_feat)
+
+        client_feats = []
+        for client_features in self.client_features_list:
+            if idx < len(client_features):
+                client_feat = client_features[idx].float().to(global_feat.device)
+                client_feat = self._adjust(client_feat)
             else:
-                targets_tensor = torch.zeros((0, 6), device=device)
+                client_feat = torch.zeros(self.target_channels, *self.target_size, dtype=torch.float32).to(global_feat.device)
+            client_feats.append(client_feat)
 
-            # 前向传播
-            pred = model(imgs)
-
-            # 计算损失
-            try:
-                loss, loss_items = compute_loss(pred, targets_tensor)
-                total_loss += loss.item()
-                epoch_loss += loss.item()
-                batch_count += 1
-
-                # 反向传播
-                optimizer.zero_grad()
-                loss.backward()
-
-                # 裁剪梯度防止爆炸
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
-                optimizer.step()
-
-            except Exception as e:
-                LOGGER.error(f"Error in loss computation or backpropagation: {str(e)}")
-                continue
-
-        # 记录epoch损失
-        if batch_count > 0:
-            avg_epoch_loss = epoch_loss / batch_count
-            LOGGER.info(f"Client Epoch {epoch} average loss: {avg_epoch_loss:.4f}")
-
-    avg_loss = total_loss / (len(dataloader) * epochs) if len(dataloader) > 0 else 0.0
-    LOGGER.info(f"Client training complete, avg loss: {avg_loss:.4f}")
-    return model.state_dict(), avg_loss
+        fused_feat = torch.cat([global_feat] + client_feats, dim=0)
+        target = self.global_targets[idx]
+        return fused_feat.detach(), target
 
 
-def a2_attention_aggregate(client_weights, client_sizes, device):
-    """
-    使用A2注意力机制加权聚合客户端模型权重
-
-    Args:
-        client_weights: 客户端权重列表
-        client_sizes: 客户端数据量列表
-        device: 计算设备
-
-    Returns:
-        加权平均后的全局权重
-    """
-    num_clients = len(client_weights)
-    total_size = sum(client_sizes)
-
-    # 获取权重键名和形状信息
-    keys = list(client_weights[0].keys())
-    global_weights = {}
-
-    for key in keys:
-        # 收集所有客户端的该参数
-        client_params = [weights[key].float() for weights in client_weights]
-        param_shape = client_params[0].shape
-
-        # 如果是标量或小参数，使用原始加权平均
-        if client_params[0].numel() <= 1 or len(param_shape) == 0:
-            weighted_sum = torch.zeros_like(client_params[0])
-            for i, param in enumerate(client_params):
-                weight_factor = client_sizes[i] / total_size
-                weighted_sum += param * weight_factor
-            global_weights[key] = weighted_sum
-            continue
-
-        # 重塑参数以便应用注意力
-        flattened_params = []
-        for param in client_params:
-            if len(param_shape) > 1:
-                # 对卷积核等参数使用平均池化减少维度
-                if len(param_shape) == 4:  # 卷积核 [out_c, in_c, h, w]
-                    # 使用自适应平均池化并展平
-                    reduced_param = F.adaptive_avg_pool2d(param.unsqueeze(0), (1, 1)).squeeze().flatten()
-                elif len(param_shape) == 2:  # 全连接层 [out, in]
-                    # 沿输入维度平均并展平
-                    reduced_param = param.mean(dim=1).flatten()
-                else:
-                    reduced_param = param.flatten()
-                flattened_params.append(reduced_param)
-            else:
-                # 确保是一维张量
-                flattened_params.append(param.flatten())
-
-        # 构建注意力输入 [num_clients, feature_dim]
-        attention_input = torch.stack(flattened_params).to(device)
-
-        # 确保是二维张量
-        if attention_input.dim() > 2:
-            attention_input = attention_input.view(attention_input.size(0), -1)
-
-        # 空间注意力（客户端重要性）
-        mean_features = attention_input.mean(dim=0, keepdim=True)  # [1, feature_dim]
-        spatial_similarity = torch.matmul(attention_input, mean_features.t())  # [num_clients, 1]
-        spatial_attention = torch.softmax(spatial_similarity.squeeze(), dim=0)  # [num_clients]
-
-        # 通道注意力（参数重要性）
-        channel_attention = torch.softmax(attention_input.mean(dim=0), dim=0)  # [feature_dim]
-
-        # 结合两种注意力
-        # 将空间注意力扩展到与通道注意力相同的维度
-        spatial_expanded = spatial_attention.unsqueeze(1)  # [num_clients, 1]
-        channel_expanded = channel_attention.unsqueeze(0)  # [1, feature_dim]
-
-        # 计算组合注意力权重
-        combined_attention = spatial_expanded * channel_expanded  # [num_clients, feature_dim]
-
-        # 归一化注意力权重（按客户端）
-        attention_weights = torch.softmax(combined_attention.sum(dim=1), dim=0)  # [num_clients]
-
-        # 应用注意力加权
-        weighted_sum = torch.zeros_like(client_params[0])
-        for i, param in enumerate(client_params):
-            # 结合数据量加权和注意力加权
-            data_weight = client_sizes[i] / total_size
-            attention_weight = attention_weights[i].item()
-            final_weight = 0.7 * data_weight + 0.3 * attention_weight  # 可调整比例
-
-            weighted_sum += param * final_weight
-
-        global_weights[key] = weighted_sum
-
-    return global_weights
+def _get_detect_branch_channels(detect_layer):
+    """获取 Detect 层每个分支的期望输入通道数"""
+    channels = []
+    for m in detect_layer.m:
+        if isinstance(m, nn.Conv2d):
+            channels.append(m.in_channels)
+        else:
+            channels.append(m[0].in_channels)
+    return channels
 
 
-def federated_train(hyp, opt, device, callbacks):
-    """联邦训练主函数"""
+def federated_train_with_feature_fusion(hyp, opt, device, callbacks):
     save_dir = Path(opt.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
 
-    # 加载超参数文件
     if isinstance(hyp, str):
         with open(hyp, errors="ignore") as f:
-            hyp = yaml.safe_load(f)  # load hyps dict
+            hyp = yaml.safe_load(f)
     LOGGER.info(colorstr("hyperparameters: ") + ", ".join(f"{k}={v}" for k, v in hyp.items()))
+    LOGGER.info(f"Number of clients: {opt.num_clients}")
 
-    # 加载数据集
     data_dict = check_dataset(opt.data)
     train_path = data_dict["train"]
     nc = 1 if opt.single_cls else int(data_dict["nc"])
     names = data_dict["names"]
 
-    # 创建全局模型
-    model = DetectionModel(opt.cfg, ch=3, nc=nc, anchors=hyp.get("anchors")).to(device)
-
-    # 加载预训练权重（如果提供）
+    # ---------------- 构造模型 ----------------
+    global_model = Model(opt.cfg, ch=3, nc=nc, anchors=hyp.get("anchors")).to(device)
     if opt.weights:
         weights = attempt_download(opt.weights)
         ckpt = torch_load(weights, map_location="cpu")
         csd = ckpt["model"].float().state_dict()
-        csd = intersect_dicts(csd, model.state_dict(), exclude=[])
-        model.load_state_dict(csd, strict=False)
-        LOGGER.info(f"Transferred {len(csd)}/{len(model.state_dict())} items from {opt.weights}")
+        csd = intersect_dicts(csd, global_model.state_dict(), exclude=[])
+        global_model.load_state_dict(csd, strict=False)
+        LOGGER.info(f"Transferred {len(csd)}/{len(global_model.state_dict())} items from {opt.weights}")
 
-    # 准备训练数据集
+    #  backbone：前 10 层，完全解冻
+    backbone = deepcopy(global_model.model[:10]).to(device)
+    for p in backbone.parameters():
+        p.requires_grad = True
+    backbone.train()
+
+    # 获取 backbone 输出通道数
+    with torch.no_grad():
+        dummy = torch.randn(1, 3, opt.imgsz // 2, opt.imgsz // 2).to(device)
+        backbone_out = backbone(dummy)
+        if isinstance(backbone_out, (list, tuple)):
+            backbone_out = backbone_out[-1]
+        TARGET_C, TARGET_H, TARGET_W = backbone_out.shape[1:]
+
+    # Detect 头各分支期望通道
+    detect_layer = global_model.model[-1]
+    branch_channels = _get_detect_branch_channels(detect_layer)
+    restore_convs = nn.ModuleList([
+        nn.Conv2d(TARGET_C, c, kernel_size=1).to(device)
+        for c in branch_channels
+    ])
+
+    # ---------------- 数据 ----------------
     train_dataset = LoadImagesAndLabels(
-        train_path,
-        opt.imgsz,
-        opt.batch_size,
-        augment=True,
-        hyp=hyp,
-        rect=opt.rect,
-        cache_images=opt.cache,
-        single_cls=opt.single_cls,
-        stride=int(max(model.stride).item()),
-        pad=0.0
+        train_path, opt.imgsz, opt.batch_size, augment=True, hyp=hyp, rect=opt.rect,
+        cache_images=opt.cache, single_cls=opt.single_cls,
+        stride=int(max(global_model.stride).item()), pad=0.0
     )
-
-    # 划分数据集到客户端
     client_datasets = split_dataset_to_clients(train_dataset, opt.num_clients)
-    client_sizes = [len(dataset) for dataset in client_datasets]
-
-    # 创建客户端数据加载器
-    # 计算客户端图像尺寸
-    client_imgsz = opt.imgsz // int(math.sqrt(opt.num_clients))
-
-    # 创建客户端数据加载器
-    client_loaders = []
-    for dataset in client_datasets:
-        loader = torch.utils.data.DataLoader(
-            dataset,
-            batch_size=opt.batch_size,
-            shuffle=True,
-            num_workers=min(opt.workers, 8),
-            pin_memory=True,
-            collate_fn=LoadImagesAndLabels.collate_fn
-        )
-        client_loaders.append(loader)
-
-    # 准备验证数据加载器
+    client_loaders = [
+        torch.utils.data.DataLoader(
+            ds, batch_size=opt.batch_size, shuffle=True,
+            num_workers=min(opt.workers, 8), pin_memory=True,
+            collate_fn=LoadImagesAndLabels.collate_fn)
+        for ds in client_datasets
+    ]
+    global_loader = torch.utils.data.DataLoader(
+        train_dataset, batch_size=opt.batch_size, shuffle=True,
+        num_workers=min(opt.workers, 8), pin_memory=True,
+        collate_fn=LoadImagesAndLabels.collate_fn
+    )
     val_loader = create_dataloader(
-        data_dict["val"],
-        opt.imgsz,
-        opt.batch_size * 2,
-        max(int(max(model.stride).item()), 32),
-        opt.single_cls,
-        hyp=hyp,
-        cache=None if opt.noval else opt.cache,
-        rect=True,
-        rank=-1,
-        workers=opt.workers * 2,
-        pad=0.5,
+        data_dict["val"], opt.imgsz, opt.batch_size * 2,
+        max(int(max(global_model.stride).item()), 32),
+        opt.single_cls, hyp=hyp, cache=None if opt.noval else opt.cache,
+        rect=True, rank=-1, workers=opt.workers * 2, pad=0.5,
         prefix=colorstr("val: ")
     )[0]
 
-    # 联邦学习主循环
+    # ---------------- 优化器 ----------------
+    final_channel_adjust = nn.Conv2d(
+        in_channels=TARGET_C * (opt.num_clients + 1),
+        out_channels=TARGET_C,
+        kernel_size=1
+    ).to(device)
+
+    optimizer = torch.optim.Adam(
+        list(backbone.parameters()) +
+        list(global_model.model[10:].parameters()) +
+        list(final_channel_adjust.parameters()) +
+        list(restore_convs.parameters()),
+        lr=hyp["lr0"],
+        weight_decay=hyp["weight_decay"]
+    )
+    compute_loss = ComputeLoss(global_model, hyp)
+
+    # ---------------- 特征提取函数 ----------------
+    def extract_feats(loader):
+        feats, targets = [], []
+        backbone.eval()
+        with torch.no_grad():
+            for imgs, tars, _, _ in loader:
+                imgs = imgs.to(device, non_blocking=True).float() / 255.
+                imgs = F.interpolate(imgs, size=(opt.imgsz // 2, opt.imgsz // 2),
+                                     mode='bilinear', align_corners=False)
+                f = backbone(imgs)
+                if isinstance(f, (list, tuple)):
+                    f = f[-1]
+                for i in range(f.size(0)):
+                    feats.append(f[i].cpu())
+                for t in tars:
+                    if t.dim() == 1:
+                        t = t.unsqueeze(0)
+                    targets.append(t)
+        backbone.train()          # <--- 恢复训练模式
+        return feats, targets
+
+    # ---------------- 联邦轮次 ----------------
     best_fitness = 0.0
-    results = (0, 0, 0, 0, 0, 0, 0)
+    for rnd in range(opt.fed_rounds):
+        LOGGER.info(f"=== Federated Round {rnd + 1}/{opt.fed_rounds} ===")
 
-    for round_idx in range(opt.fed_rounds):
-        LOGGER.info(f'=== Federated Round {round_idx + 1}/{opt.fed_rounds} ===')
-        client_weights = []
-        client_losses = []
+        # 提取特征
+        global_features, global_targets = extract_feats(global_loader)
+        client_features_list, client_targets_list = [], []
+        for cid, loader in enumerate(client_loaders):
+            LOGGER.info(f"Extracting features from client {cid + 1}/{len(client_loaders)}")
+            cfs, cts = extract_feats(loader)
+            client_features_list.append(cfs)
+            client_targets_list.append(cts)
 
-        # 客户端训练
-        for client_idx, loader in enumerate(client_loaders):
-            LOGGER.info(f'Training client {client_idx + 1}/{len(client_loaders)}')
-            client_model = deepcopy(model)
+        # 构造融合数据集（去掉 .detach()）
+        fusion_dataset = UnifiedFusionDataset(
+            global_features, global_targets, client_features_list,
+            target_channels=TARGET_C, target_size=(TARGET_H // 2, TARGET_W // 2)
+        )
+        fusion_loader = torch.utils.data.DataLoader(
+            fusion_dataset, batch_size=opt.batch_size, shuffle=True,
+            num_workers=0, pin_memory=True, collate_fn=collate_fn
+        )
 
-            # 训练客户端模型
-            client_state, loss = train_client(
-                client_model, loader, device, hyp, opt, opt.local_epochs, nc
-            )
-            client_weights.append(client_state)
-            client_losses.append(loss)
+        # 训练模式
+        backbone.train()
+        global_model.model[10:].train()
+        final_channel_adjust.train()
+        for conv in restore_convs:
+            conv.train()
 
-        # 使用A2注意力机制聚合模型权重
-        global_weights = a2_attention_aggregate(client_weights, client_sizes, device)
-        model.load_state_dict(global_weights)
+        # --------------- 本地融合训练 ---------------
+        for epoch in range(opt.local_epochs):
+            epoch_loss = 0.0
+            processed_batches = 0
+            for batch_idx, (fused, targets) in enumerate(fusion_loader):
+                valid_targets = [t for t in targets if t is not None and len(t) > 0]
+                if len(valid_targets) == 0:
+                    continue
 
-        # 验证当前模型
-        LOGGER.info("Validating aggregated model...")
+                fused = fused.to(device)
+                targets_tensor = torch.cat([t.to(device) for t in valid_targets], dim=0)
+                if targets_tensor.dim() == 2 and targets_tensor.shape[1] == 5:
+                    img_idx = torch.zeros((targets_tensor.shape[0], 1), device=targets_tensor.device)
+                    targets_tensor = torch.cat([targets_tensor, img_idx], dim=1)
 
-        # 更新EMA模型
-        ema = ModelEMA(model)
-        ema.update_attr(model, include=["yaml", "nc", "hyp", "names", "stride", "class_weights"])
+                # 前向
+                adjusted = final_channel_adjust(fused)
+                adjusted_up = F.interpolate(adjusted, size=(TARGET_H, TARGET_W),
+                                            mode='bilinear', align_corners=False)
 
-        # 验证模型
-        results, maps, _ = validate.run(
+                p3_size = (TARGET_H // 8, TARGET_W // 8)
+                p4_size = (TARGET_H // 16, TARGET_W // 16)
+                p5_size = (TARGET_H // 32, TARGET_W // 32)
+
+                p3 = restore_convs[0](F.interpolate(adjusted_up, size=p3_size, mode='bilinear', align_corners=False))
+                p4 = restore_convs[1](F.interpolate(adjusted_up, size=p4_size, mode='bilinear', align_corners=False))
+                p5 = restore_convs[2](F.interpolate(adjusted_up, size=p5_size, mode='bilinear', align_corners=False))
+
+                pred = detect_layer([p3, p4, p5])
+                if isinstance(pred, torch.Tensor):
+                    pred = [pred]
+
+                loss, loss_items = compute_loss(pred, targets_tensor)
+
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    list(backbone.parameters()) +
+                    list(global_model.model[10:].parameters()) +
+                    list(final_channel_adjust.parameters()) +
+                    list(restore_convs.parameters()), max_norm=1.0)
+                optimizer.step()
+
+                epoch_loss += loss.item()
+                processed_batches += 1
+                if (batch_idx + 1) % 10 == 0:
+                    total_norm = 0
+                    for p in backbone.parameters():
+                        if p.grad is not None:
+                            total_norm += p.grad.data.norm(2).item() ** 2
+                    total_norm = total_norm ** 0.5
+                    LOGGER.info(f"Backbone gradient norm: {total_norm:.6f}")
+                    # restore_convs
+                    for i, conv in enumerate(restore_convs):
+                        if conv.weight.grad is not None:
+                            LOGGER.info(f"Restore conv {i} gradient norm: {conv.weight.grad.data.norm(2).item():.6f}")
+
+                    # final_channel_adjust
+                    if final_channel_adjust.weight.grad is not None:
+                        LOGGER.info(
+                            f"Final channel adjust gradient norm: {final_channel_adjust.weight.grad.data.norm(2).item():.6f}")
+            avg_loss = epoch_loss / processed_batches if processed_batches else 0.0
+            LOGGER.info(f"Fusion Epoch {epoch + 1}/{opt.local_epochs}, Loss: {avg_loss:.4f}")
+
+        # --------------- 验证 ---------------
+        ema = ModelEMA(global_model)
+        ema.update_attr(global_model, include=["yaml", "nc", "hyp", "names", "stride", "class_weights"])
+        results, _, _ = validate.run(
             data_dict,
             batch_size=opt.batch_size * 2,
             imgsz=opt.imgsz,
@@ -535,51 +604,37 @@ def federated_train(hyp, opt, device, callbacks):
             save_dir=save_dir,
             plots=False,
             callbacks=callbacks,
-            compute_loss=ComputeLoss(model, hyp)  # 传递 hyp 参数
+            compute_loss=compute_loss,
+            conf_thres=0.001,
+            iou_thres=0.6,
         )
+        fi = fitness(np.array(results).reshape(1, -1)).item()
 
-        # 确保结果是数值类型而不是Tensor或numpy数组
-        def to_scalar(x):
-            if isinstance(x, torch.Tensor):
-                return x.item() if x.numel() == 1 else x.tolist()
-            elif isinstance(x, np.ndarray):
-                return x.item() if x.size == 1 else x.tolist()
-            return x
-
-        # 转换所有结果为标量
-        results = [to_scalar(x) for x in results]
-        fi = fitness(np.array(results).reshape(1, -1))
-        fi = to_scalar(fi)  # 确保fitness也是标量
-
-        # 更新最佳模型
         if fi > best_fitness:
             best_fitness = fi
             torch.save({
-                'round': round_idx,
+                'round': rnd,
                 'best_fitness': best_fitness,
-                'model': deepcopy(de_parallel(model)).half().state_dict(),
+                'model': deepcopy(de_parallel(global_model)).half().state_dict(),
                 'ema': deepcopy(ema.ema).half().state_dict(),
+                'final_channel_adjust': deepcopy(final_channel_adjust).half().state_dict(),
+                'restore_convs': deepcopy(restore_convs).half().state_dict(),
+                'backbone': deepcopy(backbone).half().state_dict(),
             }, save_dir / 'best.pt')
 
-        # 保存当前轮次模型
         torch.save({
-            'round': round_idx,
-            'model': deepcopy(de_parallel(model)).state_dict(),
+            'round': rnd,
+            'model': deepcopy(de_parallel(global_model)).state_dict(),
             'ema': deepcopy(ema.ema).state_dict(),
+            'final_channel_adjust': deepcopy(final_channel_adjust).state_dict(),
+            'restore_convs': deepcopy(restore_convs).state_dict(),
+            'backbone': deepcopy(backbone).state_dict(),
             'results': results,
-            'client_losses': client_losses,
             'opt': vars(opt)
-        }, save_dir / f'round_{round_idx}.pt')
-
-        # 记录结果
-        log_vals = [round_idx] + results + [fi]
-        with open(save_dir / 'results.txt', 'a') as f:
-            # 确保所有值都是标量
-            log_vals = [float(x) if hasattr(x, '__iter__') and not isinstance(x, str) else x for x in log_vals]
-            f.write(('%12g' * len(log_vals) + '\n') % tuple(log_vals))
+        }, save_dir / f'round_{rnd}.pt')
 
         LOGGER.info(
-            f"Round {round_idx}: Precision={results[0]:.4f}, Recall={results[1]:.4f}, "
+            f"Round {rnd}: Precision={results[0]:.4f}, Recall={results[1]:.4f}, "
             f"mAP50={results[2]:.4f}, mAP50-95={results[3]:.4f}, Fitness={fi:.4f}"
         )
 
@@ -1049,8 +1104,10 @@ def standard_train(hyp, opt, device, callbacks):
 def train(hyp, opt, device, callbacks):
     """主训练函数，根据是否启用联邦学习选择训练模式"""
     if opt.federated:
-        return federated_train(hyp, opt, device, callbacks)
+        # 使用特征融合的联邦学习
+        return federated_train_with_feature_fusion(hyp, opt, device, callbacks)
     else:
+        # 标准训练
         return standard_train(hyp, opt, device, callbacks)
 
 
@@ -1060,7 +1117,7 @@ def parse_opt(known=False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--weights", type=str, default=ROOT / "yolov5n.pt", help="initial weights path")
     parser.add_argument("--cfg", type=str, default=ROOT / "models/yolov5n.yaml", help="model.yaml path")
-    parser.add_argument("--data", type=str, default=ROOT / "data/y191.yaml", help="dataset.yaml path")
+    parser.add_argument("--data", type=str, default=ROOT / "data/191.yaml", help="dataset.yaml path")
     parser.add_argument("--hyp", type=str, default=ROOT / "data/hyps/hyp.scratch-low.yaml", help="hyperparameters path")
     parser.add_argument("--epochs", type=int, default=5, help="total training epochs")
     parser.add_argument("--batch-size", type=int, default=2, help="total batch size for all GPUs, -1 for autobatch")
@@ -1111,26 +1168,11 @@ def parse_opt(known=False):
     parser.add_argument('--federated', action='store_true', default='federated',help='enable federated learning')
     parser.add_argument('--num-clients', type=int, default=4, help='number of clients')
     parser.add_argument('--fed-rounds', type=int, default=100, help='federated learning rounds')
-    parser.add_argument('--local-epochs', type=int, default=3, help='local epochs per client per round')
+    parser.add_argument('--local-epochs', type=int, default=1, help='local epochs per client per round')
 
     return parser.parse_known_args()[0] if known else parser.parse_args()
 
 def main(opt, callbacks=Callbacks()):
-    """
-    Runs the main entry point for training or hyperparameter evolution with specified options and optional callbacks.
-
-    Args:
-        opt (argparse.Namespace): The command-line arguments parsed for YOLOv5 training and evolution.
-        callbacks (ultralytics.utils.callbacks.Callbacks, optional): Callback functions for various training stages.
-            Defaults to Callbacks().
-
-    Returns:
-        None
-
-    Note:
-        For detailed usage, refer to:
-        https://github.com/ultralytics/yolov5/tree/master/models
-    """
     if RANK in {-1, 0}:
         print_args(vars(opt))
         check_git_status()
@@ -1173,7 +1215,7 @@ def main(opt, callbacks=Callbacks()):
         # torch.distributed 要求 MASTER_ADDR / PORT 存在
         os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
         os.environ.setdefault('MASTER_PORT', '12355')
-        dist.init_process_group(backend='nccl' if torch.cuda.is_available() else 'gloo',
+        dist.init_process_group(backend='gloo',
                                 rank=0,
                                 world_size=1)
     if LOCAL_RANK != -1:
@@ -1424,62 +1466,6 @@ def generate_individual(input_ranges, individual_length):
 
 
 def run(**kwargs):
-    """
-    Execute YOLOv5 training with specified options, allowing optional overrides through keyword arguments.
-
-    Args:
-        weights (str, optional): Path to initial weights. Defaults to ROOT / 'yolov5s.pt'.
-        cfg (str, optional): Path to model YAML configuration. Defaults to an empty string.
-        data (str, optional): Path to dataset YAML configuration. Defaults to ROOT / 'data/coco128.yaml'.
-        hyp (str, optional): Path to hyperparameters YAML configuration. Defaults to ROOT / 'data/hyps/hyp.scratch-low.yaml'.
-        epochs (int, optional): Total number of training epochs. Defaults to 100.
-        batch_size (int, optional): Total batch size for all GPUs. Use -1 for automatic batch size determination. Defaults to 16.
-        imgsz (int, optional): Image size (pixels) for training and validation. Defaults to 640.
-        rect (bool, optional): Use rectangular training. Defaults to False.
-        resume (bool | str, optional): Resume most recent training with an optional path. Defaults to False.
-        nosave (bool, optional): Only save the final checkpoint. Defaults to False.
-        noval (bool, optional): Only validate at the final epoch. Defaults to False.
-        noautoanchor (bool, optional): Disable AutoAnchor. Defaults to False.
-        noplots (bool, optional): Do not save plot files. Defaults to False.
-        evolve (int, optional): Evolve hyperparameters for a specified number of generations. Use 300 if provided without a
-            value.
-        evolve_population (str, optional): Directory for loading population during evolution. Defaults to ROOT / 'data/ hyps'.
-        resume_evolve (str, optional): Resume hyperparameter evolution from the last generation. Defaults to None.
-        bucket (str, optional): gsutil bucket for saving checkpoints. Defaults to an empty string.
-        cache (str, optional): Cache image data in 'ram' or 'disk'. Defaults to None.
-        image_weights (bool, optional): Use weighted image selection for training. Defaults to False.
-        device (str, optional): CUDA device identifier, e.g., '0', '0,1,2,3', or 'cpu'. Defaults to an empty string.
-        multi_scale (bool, optional): Use multi-scale training, varying image size by ±50%. Defaults to False.
-        single_cls (bool, optional): Train with multi-class data as single-class. Defaults to False.
-        optimizer (str, optional): Optimizer type, choices are ['SGD', 'Adam', 'AdamW']. Defaults to 'SGD'.
-        sync_bn (bool, optional): Use synchronized BatchNorm, only available in DDP mode. Defaults to False.
-        workers (int, optional): Maximum dataloader workers per rank in DDP mode. Defaults to 8.
-        project (str, optional): Directory for saving training runs. Defaults to ROOT / 'runs/train'.
-        name (str, optional): Name for saving the training run. Defaults to 'exp'.
-        exist_ok (bool, optional): Allow existing project/name without incrementing. Defaults to False.
-        quad (bool, optional): Use quad dataloader. Defaults to False.
-        cos_lr (bool, optional): Use cosine learning rate scheduler. Defaults to False.
-        label_smoothing (float, optional): Label smoothing epsilon value. Defaults to 0.0.
-        patience (int, optional): Patience for early stopping, measured in epochs without improvement. Defaults to 100.
-        freeze (list, optional): Layers to freeze, e.g., backbone=10, first 3 layers = [0, 1, 2]. Defaults to [0].
-        save_period (int, optional): Frequency in epochs to save checkpoints. Disabled if < 1. Defaults to -1.
-        seed (int, optional): Global training random seed. Defaults to 0.
-        local_rank (int, optional): Automatic DDP Multi-GPU argument. Do not modify. Defaults to -1.
-
-    Returns:
-        None: The function initiates YOLOv5 training or hyperparameter evolution based on the provided options.
-
-    Examples:
-        ```python
-        import train
-        train.run(data='coco128.yaml', imgsz=320, weights='yolov5m.pt')
-        ```
-
-    Notes:
-        - Models: https://github.com/ultralytics/yolov5/tree/master/models
-        - Datasets: https://github.com/ultralytics/yolov5/tree/master/data
-        - Tutorial: https://docs.ultralytics.com/yolov5/tutorials/train_custom_data
-    """
     opt = parse_opt(True)
     for k, v in kwargs.items():
         setattr(opt, k, v)

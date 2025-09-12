@@ -188,49 +188,46 @@ class ComputeLoss:
         return (lbox + lobj + lcls) * bs, torch.cat((lbox, lobj, lcls)).detach()
 
     def build_targets(self, p, targets):
-        """Prepares model targets from input targets (image,class,x,y,w,h) for loss computation, returning class, box,
-        indices, and anchors.
-        """
+        """准备模型目标，支持 [B,na,H,W,no] 5维输入（联邦学习 dummy pred 场景）。"""
+        if len(p) != self.nl:
+            raise ValueError(f"Expected {self.nl} detection outputs, got {len(p)}")
         na, nt = self.na, targets.shape[0]  # number of anchors, targets
         tcls, tbox, indices, anch = [], [], [], []
-        gain = torch.ones(7, device=self.device)  # normalized to gridspace gain
-        ai = torch.arange(na, device=self.device).float().view(na, 1).repeat(1, nt)  # same as .repeat_interleave(nt)
+        gain = torch.ones(7, device=self.device)  # normalized -> grid gain
+        ai = torch.arange(na, device=self.device).float().view(na, 1).repeat(1, nt)  # anchor indices
         targets = torch.cat((targets.repeat(na, 1, 1), ai[..., None]), 2)  # append anchor indices
 
         g = 0.5  # bias
-        off = (
-            torch.tensor(
-                [
-                    [0, 0],
-                    [1, 0],
-                    [0, 1],
-                    [-1, 0],
-                    [0, -1],  # j,k,l,m
-                    # [1, 1], [1, -1], [-1, 1], [-1, -1],  # jk,jm,lk,lm
-                ],
-                device=self.device,
-            ).float()
-            * g
-        )  # offsets
+        off = torch.tensor(
+            [[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1]], device=self.device
+        ).float() * g  # 5 offsets
 
         for i in range(self.nl):
-            anchors, shape = self.anchors[i], p[i].shape
-            gain[2:6] = torch.tensor(shape)[[3, 2, 3, 2]]  # xyxy gain
+            anchors = self.anchors[i]
+            shape = p[i].shape
+
+            # ✅ 支持 3/4/5 维
+            if len(shape) == 3:  # [C, H, W]
+                gain[2:6] = torch.tensor([shape[2], shape[1], shape[2], shape[1]], device=self.device)
+            elif len(shape) == 4:  # [B, C, H, W]
+                gain[2:6] = torch.tensor(shape)[[3, 2, 3, 2]]
+            elif len(shape) == 5:  # [B, na, H, W, C]
+                gain[2:6] = torch.tensor(shape)[[3, 2, 3, 2]]
+            else:
+                raise ValueError(f"Unexpected shape format: {shape}")
 
             # Match targets to anchors
-            t = targets * gain  # shape(3,n,7)
+            t = targets * gain
             if nt:
-                # Matches
                 r = t[..., 4:6] / anchors[:, None]  # wh ratio
-                j = torch.max(r, 1 / r).max(2)[0] < self.hyp["anchor_t"]  # compare
-                # j = wh_iou(anchors, t[:, 4:6]) > model.hyp['iou_t']  # iou(3,n)=wh_iou(anchors(3,2), gwh(n,2))
-                t = t[j]  # filter
+                j = torch.max(r, 1. / r).max(2)[0] < self.hyp["anchor_t"]  # filter
+                t = t[j]  # (M, 7)
 
                 # Offsets
                 gxy = t[:, 2:4]  # grid xy
-                gxi = gain[[2, 3]] - gxy  # inverse
-                j, k = ((gxy % 1 < g) & (gxy > 1)).T
-                l, m = ((gxi % 1 < g) & (gxi > 1)).T
+                gxi = gain[[2, 3]] - gxy
+                j, k = ((gxy % 1. < g) & (gxy > 1.)).T
+                l, m = ((gxi % 1. < g) & (gxi > 1.)).T
                 j = torch.stack((torch.ones_like(j), j, k, l, m))
                 t = t.repeat((5, 1, 1))[j]
                 offsets = (torch.zeros_like(gxy)[None] + off[:, None])[j]
@@ -244,10 +241,21 @@ class ComputeLoss:
             gij = (gxy - offsets).long()
             gi, gj = gij.T  # grid indices
 
-            # Append
-            indices.append((b, a, gj.clamp_(0, shape[2] - 1), gi.clamp_(0, shape[3] - 1)))  # image, anchor, grid
+            # ✅ clamp 支持 3/4/5 维
+            if len(shape) == 3:
+                gj = gj.clamp_(0, shape[1] - 1)
+                gi = gi.clamp_(0, shape[2] - 1)
+            elif len(shape) == 4:
+                gj = gj.clamp_(0, shape[2] - 1)
+                gi = gi.clamp_(0, shape[3] - 1)
+            elif len(shape) == 5:
+                gj = gj.clamp_(0, shape[2] - 1)
+                gi = gi.clamp_(0, shape[3] - 1)
+            else:
+                raise ValueError(f"Unexpected shape format in clamp: {shape}")
+
+            indices.append((b, a, gj, gi))  # image, anchor, grid indices
             tbox.append(torch.cat((gxy - gij, gwh), 1))  # box
             anch.append(anchors[a])  # anchors
             tcls.append(c)  # class
-
         return tcls, tbox, indices, anch
